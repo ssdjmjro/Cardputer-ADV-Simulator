@@ -1,0 +1,6 @@
+build/
+waveos-sim
+sdcard/
+.simstate/
+screenshots/
+build.log
