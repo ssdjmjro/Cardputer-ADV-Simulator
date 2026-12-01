@@ -7,7 +7,7 @@ same keyboard layout. Good for showing the firmware off, trying changes without 
 ```
 git clone https://github.com/ssdjmjro/WaveOS.git
 cd WaveOS
-git clone https://github.com/ssdjmjro/WaveOS-Simulator.git sim
+git clone https://github.com/ssdjmjro/Cardputer-ADV-Simulator.git sim
 cd sim
 make run          # first build takes ~30 s; also puts 3 demo songs on the virtual SD card
 ```
