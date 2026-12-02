@@ -4,3 +4,6 @@ sdcard/
 .simstate/
 screenshots/
 build.log
+qemu/qemu-system-xtensa
+sdcard.img
+qemu/esp32s3*.bin

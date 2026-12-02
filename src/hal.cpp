@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 #include <poll.h>
+#include <errno.h>
 #include <unistd.h>
 #include <limits.h>
 #include <sys/stat.h>
@@ -92,9 +93,16 @@ static void stdinThread() {
   std::string line;
   for (;;) {
     int c = getchar();
-    if (c == EOF) return;
+    if (c == EOF) {
+      if (getenv("WAVEOS_SIM_DEBUGIO")) fprintf(stderr, "[io] EOF feof=%d err=%d\n", feof(stdin), errno);
+      if (feof(stdin)) return;      // really closed
+      clearerr(stdin);              // EAGAIN: stdin was made non-blocking (the emulator's stdio): try again
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      continue;
+    }
     line += (char)c;
     if (c != '\n') continue;
+    if (getenv("WAVEOS_SIM_DEBUGIO")) fprintf(stderr, "[io] line %s", line.c_str());
     std::lock_guard<std::mutex> l(inMx);
     if (line.rfind("!shot ", 0) == 0 || line.rfind("!key ", 0) == 0 || line.rfind("!btn ", 0) == 0) { std::string p = line.substr(line[1] == 's' ? 6 : 1); while (!p.empty() && isspace((uint8_t)p.back())) p.pop_back(); shotReq.push_back(p); }
     else for (char ch : line) inBuf.push_back((uint8_t)ch);
@@ -326,9 +334,10 @@ void sim::reboot(const char* reason, const char* wake) {
   perror("[sim] restart failed");
   _exit(1);
 }
+void sim::startIO() { std::thread(stdinThread).detach(); }
 void sim::startFirmware() {
   loadClock();
-  std::thread(stdinThread).detach();
+  startIO();
   std::thread(watchdogThread).detach();
   std::thread([] {
     curTask = new SimTask{std::this_thread::get_id(), "loopTask"};

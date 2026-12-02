@@ -37,6 +37,7 @@ std::string sdRoot();                            // the virtual SD card folder
 std::string dataDir();                           // simulator-only state (clock, NVS)
 [[noreturn]] void reboot(const char* resetReason, const char* wakeCause);
 void startFirmware();                            // runs setup() + loop() on the "loopTask" thread
+void startIO();                                  // stdin test commands only
 uint32_t cpuMHz();
 void audioInit();
 void audioClose();

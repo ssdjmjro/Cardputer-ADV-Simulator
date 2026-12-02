@@ -76,6 +76,34 @@ struct Speaker_Class {
   volatile uint8_t _vol = 64;
 };
 
+// microphone: the PC's default recording device (or a test tone: WAVEOS_SIM_MICTONE=<Hz>)
+struct mic_config_t {
+  int pin_data_in = 46, pin_bck = 41, pin_ws = 43, pin_mck = -1;
+  uint32_t sample_rate = 16000;
+  bool stereo = false;
+  int input_offset = 0;
+  uint8_t over_sampling = 2;
+  uint8_t magnification = 16;
+  uint8_t noise_filter_level = 0;
+  bool use_adc = false;
+  size_t dma_buf_len = 128, dma_buf_count = 8;
+  uint8_t task_priority = 2, task_pinned_core = 255;
+};
+struct Mic_Class {
+  mic_config_t config() const { return _cfg; }
+  void config(const mic_config_t& c) { _cfg = c; }
+  bool begin();
+  void end();
+  bool isEnabled() const { return true; }
+  bool isRunning() const { return _running; }
+  size_t isRecording() const { return 0; }
+  void setSampleRate(uint32_t r) { _cfg.sample_rate = r; }
+  bool record(int16_t* d, size_t n, uint32_t rate, bool stereo = false);
+  bool record(int16_t* d, size_t n) { return record(d, n, _cfg.sample_rate); }
+  mic_config_t _cfg;
+  bool _running = false;
+};
+
 struct Imu_Class {
   bool isEnabled() const { return true; }
   bool update() { return true; }
@@ -98,6 +126,7 @@ struct M5Unified {
   board_t getBoard() const { return board_t::board_M5CardputerADV; }
   Speaker_Class Speaker;
   Imu_Class Imu;
+  Mic_Class Mic;
   Power_Class Power;
   I2C_Class In_I2C;
   SimDisplay& Display;

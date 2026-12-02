@@ -156,3 +156,49 @@ bool m5::Imu_Class::getAccel(float* x, float* y, float* z) { sim::accel(*x, *y, 
 
 int16_t m5::Power_Class::getBatteryVoltage() { return 4120 + random(-6, 6); }
 int32_t m5::Power_Class::getBatteryLevel() { return 86; }
+
+// ------------------------------------------------------------------ microphone
+static SDL_AudioDeviceID capDev = 0;
+static uint32_t capRate = 16000;
+static double tonePhase = 0;
+bool m5::Mic_Class::begin() {
+  end();
+  capRate = _cfg.sample_rate ? _cfg.sample_rate : 16000;
+  if (!getenv("WAVEOS_SIM_MICTONE")) {
+    SDL_AudioSpec want{}, have{};
+    want.freq = capRate; want.format = AUDIO_S16SYS; want.channels = 1; want.samples = 256;
+    capDev = SDL_OpenAudioDevice(nullptr, 1, &want, &have, 0);
+    if (!capDev) { printf("[sim] no microphone on this PC: %s\n", SDL_GetError()); return false; }
+    SDL_PauseAudioDevice(capDev, 0);
+  }
+  _running = true;
+  return true;
+}
+void m5::Mic_Class::end() {
+  if (capDev) { SDL_CloseAudioDevice(capDev); capDev = 0; }
+  _running = false;
+}
+bool m5::Mic_Class::record(int16_t* d, size_t n, uint32_t rate, bool) {
+  if (!_running) return false;
+  float g = _cfg.magnification / 16.0f;
+  if (const char* t = getenv("WAVEOS_SIM_MICTONE")) {  // a test signal: a plucked string at that pitch + room noise
+    double f = atof(t);
+    delay(n * 1000 / capRate);
+    for (size_t i = 0; i < n; i++) {
+      double v = sin(tonePhase) * 6000 + sin(tonePhase * 2) * 2500 + sin(tonePhase * 3) * 1200 + random(-300, 300);
+      tonePhase += 2 * PI * f / capRate;
+      d[i] = (int16_t)constrain((int)(v * g), -32768, 32767);
+    }
+    return true;
+  }
+  size_t got = 0;
+  uint32_t t0 = millis();
+  while (got < n && _running && millis() - t0 < 1000) {
+    uint32_t b = SDL_DequeueAudio(capDev, d + got, (n - got) * 2);
+    got += b / 2;
+    if (got < n) delay(2);
+  }
+  for (size_t i = 0; i < got; i++) d[i] = (int16_t)constrain((int)(d[i] * g), -32768, 32767);
+  for (size_t i = got; i < n; i++) d[i] = 0;
+  return true;
+}

@@ -22,6 +22,25 @@ Needs `g++`, `python3` and the SDL2 runtime (`libsdl2-2.0-0`, already installed 
 SDL2 headers (zlib license, see `third_party/SDL2/COPYRIGHT.txt`) are included in `third_party/`, so no root / dev packages are needed. The M5GFX and
 ESP8266Audio libraries are taken from `~/Arduino/libraries` (override with `make LIBS_DIR=...`).
 
+## Run any Cardputer ADV firmware (.bin)
+
+The **Cardputer ADV Emulator** desktop icon (or `./waveos-sim firmware.bin [--sd card.img]`) runs a real
+compiled firmware in an emulated ESP32-S3: Espressif's QEMU plus a Cardputer ADV board added by this
+project (`qemu/cardputer-adv.patch`):
+
+- **screen**: ST7789 on the shared SPI bus (with DMA), and the ID read M5GFX uses to recognise the board
+- **keyboard**: the TCA8418 keyboard chip on I2C, with its interrupt line (your PC keys / mouse as usual)
+- **SD card**: a FAT32 **image file** (`sdcard.img`, 256 MB, made on first run) on SPI; add files with
+  `mcopy -i sdcard.img song.mp3 ::/music/` or mount it
+- **G0** button, GPIO pull-ups / open-drain, the ADC calibration, both I2C controllers
+- the firmware's flash (settings, NVS) is kept in `.simstate/flash-<name>.bin` until the .bin changes
+- a full merged image (bootloader at 0x0) is used as is; an app-only .bin gets a bootloader + 8 MB
+  partition table around it
+
+Not emulated (yet): sound, microphone, Wi-Fi / Bluetooth, USB serial (UART0 output is printed in the
+terminal), the backlight dimming. Build the emulator once with `tools/build_qemu.sh` (needs
+`libglib2.0-dev libpixman-1-dev libgcrypt20-dev ninja-build`).
+
 ## Controls
 
 | PC | Cardputer |
@@ -49,6 +68,8 @@ side panel shows a zoomed copy. The window can be resized; the screen stays shar
   (F1) and then restarts the firmware, like the device.
 - **Watchdog**: if the main loop hangs for 15 s the firmware restarts, like the device.
 - **Clock**: starts at PC time; setting it in CLOCK only changes the simulator's clock.
+- **Microphone** (WAVE OS 2 MIC apps, Pixel Pet `V`): the PC's default recording device. For tests,
+  `WAVEOS_SIM_MICTONE=110 ./waveos-sim` feeds a 110 Hz plucked-string tone instead.
 - **Motion sensor**: flat on a desk, plus F5 / F6-F9.
 - **Battery**: a steady ~4.1 V.
 - Not simulated: IR (sending does nothing, nothing is received) and the GPIO pins (METER reads nothing connected).

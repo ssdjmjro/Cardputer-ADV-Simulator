@@ -1,0 +1,1371 @@
+diff --git a/hw/misc/cardputer.c b/hw/misc/cardputer.c
+new file mode 100644
+index 0000000..37cf65a
+--- /dev/null
++++ b/hw/misc/cardputer.c
+@@ -0,0 +1,1150 @@
++/*
++ * M5Stack Cardputer ADV board for the ESP32-S3 QEMU machine
++ *
++ * Adds the peripherals a Cardputer firmware needs that the esp32s3 machine does not emulate:
++ *  - GPIO (all 49 pins, input levels, edge/level interrupts)
++ *  - GP-SPI2 (+GDMA) with an ST7789 LCD (135x240, DC = GPIO34, CS = GPIO37)
++ *  - GP-SPI3 with an SD card in SPI mode (CS = GPIO12), backed by -drive if=sd (a FAT image file)
++ *  - I2C0 / I2C1 sharing one bus: TCA8418 keyboard (0x34, INT = GPIO11) and an ES8311 stub (0x18)
++ *  - SENS (ADC one-shot always "done") so the ADC calibration at start-up does not hang
++ *
++ * The simulator window talks to it through a shared memory file (env CARDPUTER_SHM): the LCD
++ * picture and the backlight go out, key presses and the G0 button come in.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "qemu/timer.h"
++#include "qemu/main-loop.h"
++#include "qapi/error.h"
++#include "hw/hw.h"
++#include "hw/sysbus.h"
++#include "hw/irq.h"
++#include "hw/i2c/i2c.h"
++#include "hw/ssi/ssi.h"
++#include "hw/sd/sd.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "sysemu/blockdev.h"
++#include "sysemu/block-backend.h"
++#include "hw/dma/esp_gdma.h"
++#include "hw/misc/cardputer.h"
++#include <sys/mman.h>
++#include <fcntl.h>
++
++static int card_debug = -1;
++#define CDBG(...) do { if (card_debug < 0) card_debug = getenv("CARDPUTER_DEBUG") != NULL; if (card_debug) fprintf(stderr, __VA_ARGS__); } while (0)
++
++#define LCD_W 135
++#define LCD_H 240
++#define CARD_SHM_MAGIC 0x43415244u  /* "CARD" */
++
++typedef struct CardShm {
++    uint32_t magic;
++    volatile uint32_t frame;       /* +1 on every finished RAMWR */
++    volatile uint32_t backlight;   /* 0..255 */
++    volatile uint32_t flags;       /* bit0 display on, bit1 sleeping */
++    uint16_t fb[LCD_W * LCD_H];    /* portrait panel picture, RGB565 */
++    volatile uint32_t kw, kr;      /* key ring: written by the window, read here */
++    volatile uint8_t keys[256];    /* x | y << 4, bit7 = pressed */
++    volatile uint32_t g0;          /* 1 = G0 held */
++    volatile uint32_t alive;       /* window heartbeat */
++} CardShm;
++
++/* ------------------------------------------------------------------ TCA8418 keyboard (I2C 0x34) */
++#define TYPE_CARD_TCA8418 "cardputer.tca8418"
++OBJECT_DECLARE_SIMPLE_TYPE(CardTca8418, CARD_TCA8418)
++struct CardTca8418 {
++    I2CSlave parent_obj;
++    uint8_t regs[0x30];
++    uint8_t fifo[10];
++    int count;
++    int ptr;
++    bool first;
++    CardputerState *board;
++};
++
++static void cardputer_kb_int_update(CardputerState *s);
++
++static uint8_t tca_read(CardTca8418 *t, int r)
++{
++    if (r == 0x04) {  /* KEY_EVENT_A: pops the FIFO */
++        if (!t->count) {
++            return 0;
++        }
++        uint8_t v = t->fifo[0];
++        memmove(t->fifo, t->fifo + 1, sizeof(t->fifo) - 1);
++        t->count--;
++        t->regs[0x03] = (t->regs[0x03] & 0xf0) | t->count;
++        return v;
++    }
++    if (r == 0x03) {
++        return (t->regs[0x03] & 0xf0) | t->count;
++    }
++    return r < (int)sizeof(t->regs) ? t->regs[r] : 0;
++}
++
++static void tca_push(CardTca8418 *t, uint8_t ev)
++{
++    if (t->count >= 10) {
++        t->regs[0x02] |= 0x08;  /* overflow */
++    } else {
++        t->fifo[t->count++] = ev;
++    }
++    t->regs[0x02] |= 0x01;      /* K_INT */
++    if (t->board) {
++        cardputer_kb_int_update(t->board);
++    }
++}
++
++static int tca_event(I2CSlave *i2c, enum i2c_event ev)
++{
++    CardTca8418 *t = CARD_TCA8418(i2c);
++    if (ev == I2C_START_SEND) {
++        t->first = true;
++    }
++    return 0;
++}
++
++static int tca_send(I2CSlave *i2c, uint8_t data)
++{
++    CardTca8418 *t = CARD_TCA8418(i2c);
++    if (t->first) {
++        t->ptr = data;
++        t->first = false;
++        return 0;
++    }
++    if (t->ptr == 0x02) {      /* INT_STAT: write 1 to clear */
++        t->regs[0x02] &= ~data;
++        if (t->count) {
++            t->regs[0x02] |= 0x01;  /* events still waiting: stays set */
++        }
++        if (t->board) {
++            cardputer_kb_int_update(t->board);
++        }
++    } else if (t->ptr < (int)sizeof(t->regs)) {
++        t->regs[t->ptr] = data;
++    }
++    t->ptr++;
++    return 0;
++}
++
++static uint8_t tca_recv(I2CSlave *i2c)
++{
++    CardTca8418 *t = CARD_TCA8418(i2c);
++    uint8_t v = tca_read(t, t->ptr);
++    if (t->ptr == 0x04 && v) CDBG("[kb] firmware read event %02x\n", v);
++    if (t->ptr != 0x04) {
++        t->ptr++;
++    }
++    return v;
++}
++
++static void tca_class_init(ObjectClass *klass, void *data)
++{
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++    k->event = tca_event;
++    k->send = tca_send;
++    k->recv = tca_recv;
++}
++
++static const TypeInfo tca_info = {
++    .name = TYPE_CARD_TCA8418,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(CardTca8418),
++    .class_init = tca_class_init,
++};
++
++/* ------------------------------------------------------------------ plain register chip (codec, IMU) */
++#define TYPE_CARD_REGCHIP "cardputer.regchip"
++OBJECT_DECLARE_SIMPLE_TYPE(CardRegChip, CARD_REGCHIP)
++struct CardRegChip {
++    I2CSlave parent_obj;
++    uint8_t regs[256];
++    uint8_t ptr;
++    bool first;
++};
++static int reg_event(I2CSlave *i2c, enum i2c_event ev)
++{
++    CardRegChip *c = CARD_REGCHIP(i2c);
++    if (ev == I2C_START_SEND) {
++        c->first = true;
++    }
++    return 0;
++}
++static int reg_send(I2CSlave *i2c, uint8_t data)
++{
++    CardRegChip *c = CARD_REGCHIP(i2c);
++    if (c->first) {
++        c->ptr = data;
++        c->first = false;
++    } else {
++        c->regs[c->ptr++] = data;
++    }
++    return 0;
++}
++static uint8_t reg_recv(I2CSlave *i2c)
++{
++    CardRegChip *c = CARD_REGCHIP(i2c);
++    return c->regs[c->ptr++];
++}
++static void reg_class_init(ObjectClass *klass, void *data)
++{
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++    k->event = reg_event;
++    k->send = reg_send;
++    k->recv = reg_recv;
++}
++static const TypeInfo regchip_info = {
++    .name = TYPE_CARD_REGCHIP,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(CardRegChip),
++    .class_init = reg_class_init,
++};
++
++/* ------------------------------------------------------------------ GPIO */
++#define PIN_G0      0
++#define PIN_KB_INT  11
++#define PIN_SD_CS   12
++#define PIN_LCD_RST 33
++#define PIN_LCD_DC  34
++#define PIN_LCD_CS  37
++#define PIN_LCD_BL  38
++
++/* pins with a pull-up resistor on the Cardputer ADV board: G0, keyboard I2C, keyboard INT, SD CS + MISO */
++#define BOARD_PULLED ((1ull << 0) | (1ull << 8) | (1ull << 9) | (1ull << 11) | (1ull << 12) | (1ull << 39))
++
++/* internal pulls: RTC pads for GPIO0-21, the IO_MUX for the rest */
++static void pin_pulls(CardputerState *s, int pin, bool *pu, bool *pd)
++{
++    uint32_t mux = s->iomux[(0x04 + pin * 4) / 4];
++    *pu = mux & (1u << 8);
++    *pd = mux & (1u << 7);
++    if (pin <= 21) {
++        int off = pin <= 14 ? 0x84 + pin * 4 : 0xC0 + (pin - 15) * 4;
++        uint32_t r = s->rtcio[off / 4];
++        if (r & ((1u << 27) | (1u << 28))) {
++            *pu = r & (1u << 27);
++            *pd = r & (1u << 28);
++        } else if (!(s->iomux[(0x04 + pin * 4) / 4] & ((1u << 7) | (1u << 8)))) {
++            *pu = *pd = false;
++        }
++    }
++}
++
++static bool gpio_level(CardputerState *s, int pin)
++{
++    if ((s->enable >> pin) & 1) {
++        bool high = (s->out >> pin) & 1;
++        bool open_drain = s->pin[pin] & (1u << 2);   /* PAD_DRIVER */
++        if (!high || !open_drain) {
++            return high;
++        }
++        /* open drain and released: the line is wherever the rest of the board puts it */
++    }
++    if ((s->slave_drive >> pin) & 1) {
++        return (s->slave_level >> pin) & 1;   /* a chip on the board drives this line */
++    }
++    if ((BOARD_PULLED >> pin) & 1) {
++        return (s->ext >> pin) & 1;       /* the board's pull-up wins over a weak internal pull-down */
++    }
++    bool pu, pd;
++    pin_pulls(s, pin, &pu, &pd);
++    return pu && !pd;                     /* floating pin: follows the internal pull (none reads low) */
++}
++
++static void gpio_irq_update(CardputerState *s)
++{
++    uint64_t pending = 0;
++    for (int i = 0; i < 49; i++) {
++        if (((s->status >> i) & 1) && (s->pin[i] & (0x1f << 13))) {
++            pending |= 1ull << i;
++        }
++    }
++    qemu_set_irq(s->gpio_irq, pending != 0);
++}
++
++/* an input or output level changed: interrupts, chip selects */
++static uint64_t gpio_all_levels_nosoft(CardputerState *s)
++{
++    uint64_t v = 0;
++    for (int i = 0; i < 49; i++) {
++        if (gpio_level(s, i)) {
++            v |= 1ull << i;
++        }
++    }
++    return v;
++}
++
++#define PIN_LCD_MOSI 35
++#define PIN_LCD_SCLK 36
++static void lcd_byte(CardputerState *s, uint8_t b, bool data);
++
++/* the LCD bus driven by hand (bit-banged), as the M5GFX board detection does it */
++static void softspi_edge(CardputerState *s, uint64_t before, uint64_t now)
++{
++    SoftSpi *q = &s->soft;
++    bool cs_b = (before >> PIN_LCD_CS) & 1, cs_n = (now >> PIN_LCD_CS) & 1;
++    if (cs_b && !cs_n) { q->nbits = 0; q->byte = 0; q->rbits = 0; CDBG("[softspi] CS low en=%d\n", (int)((s->enable >> PIN_LCD_MOSI) & 1)); }
++    if (!cs_b && cs_n) { CDBG("\n[softspi] CS high rbits=%d rpos=%d\n", q->rbits, q->rpos); q->rbits = 0; s->slave_drive &= ~(1ull << PIN_LCD_MOSI); }
++    if (cs_n) return;
++    bool clk_b = (before >> PIN_LCD_SCLK) & 1, clk_n = (now >> PIN_LCD_SCLK) & 1;
++    if (!clk_b && clk_n) {          /* rising edge: the host samples / we sample */
++        if (q->rbits) {
++            q->rbits--;
++            q->rpos++;
++        } else if ((s->enable >> PIN_LCD_MOSI) & 1) {
++            q->byte = (q->byte << 1) | ((now >> PIN_LCD_MOSI) & 1);
++            if (++q->nbits == 8) {
++                bool dc = (now >> PIN_LCD_DC) & 1;
++                CDBG("[softspi] byte %02x dc=%d\n", q->byte, dc);
++                lcd_byte(s, q->byte, dc);
++                if (!dc && (q->byte == 0x04 || q->byte == 0x09 || q->byte == 0x0A || (q->byte >= 0xDA && q->byte <= 0xDC))) {
++                    /* answer: 1 dummy bit, then the ID bytes, MSB first */
++                    uint64_t v = q->byte == 0x04 ? 0x858552ull << 8 : q->byte == 0xDA || q->byte == 0xDB ? 0x85ull << 24 : q->byte == 0xDC ? 0x52ull << 24 : 0x9cull << 24;
++                    q->rdata = v;
++                    q->rbits = 1 + 32 + 8;
++                    q->rpos = -1;
++                }
++                q->nbits = 0;
++                q->byte = 0;
++            }
++        }
++    }
++    if (clk_b && !clk_n && q->rbits) {   /* falling edge: put the next answer bit on the line */
++        int bit = q->rpos < 0 ? 0 : (q->rpos < 32 ? (int)((q->rdata >> (31 - q->rpos)) & 1) : 0);
++        static int nb; if (nb++ < 45) CDBG("%d", bit);
++        s->slave_drive |= 1ull << PIN_LCD_MOSI;
++        if (bit) s->slave_level |= 1ull << PIN_LCD_MOSI; else s->slave_level &= ~(1ull << PIN_LCD_MOSI);
++    }
++}
++
++/* the keyboard I2C (SDA = GPIO8, SCL = GPIO9) driven by hand: M5GFX's board detection uses a software I2C.
++ * The board's chips sit behind the same QEMU I2C bus as the hardware controllers. */
++#define PIN_I2C_SDA 8
++#define PIN_I2C_SCL 9
++enum { BB_IDLE, BB_ADDR, BB_WR, BB_RD, BB_NACKED };
++static void bb_sda(CardputerState *s, bool low)
++{
++    if (low) { s->slave_drive |= 1ull << PIN_I2C_SDA; s->slave_level &= ~(1ull << PIN_I2C_SDA); }
++    else s->slave_drive &= ~(1ull << PIN_I2C_SDA);
++}
++static void bitbang_i2c_edge(CardputerState *s, uint64_t before, uint64_t now)
++{
++    BbI2c *q = &s->bb;
++    bool sda_b = (before >> PIN_I2C_SDA) & 1, sda_n = (now >> PIN_I2C_SDA) & 1;
++    bool scl_b = (before >> PIN_I2C_SCL) & 1, scl_n = (now >> PIN_I2C_SCL) & 1;
++    bool ours = (s->slave_drive >> PIN_I2C_SDA) & 1;
++    if (scl_b && scl_n && sda_b != sda_n && !ours) {
++        if (!sda_n) {                     /* START (or repeated START) */
++            q->st = BB_ADDR; q->bitn = 0; q->byte = 0; q->acking = false;
++        } else {                          /* STOP */
++            if (q->open) { i2c_end_transfer(s->bus); q->open = false; }
++            q->st = BB_IDLE; bb_sda(s, false);
++        }
++        return;
++    }
++    if (q->st == BB_IDLE || q->st == BB_NACKED) return;
++    if (!scl_b && scl_n) {                /* SCL rising: bits are sampled */
++        if ((q->st == BB_ADDR || q->st == BB_WR) && q->bitn < 8) {
++            q->byte = (q->byte << 1) | sda_n;
++            q->bitn++;
++        } else if (q->st == BB_RD) {
++            if (q->bitn < 8) q->bitn++;
++            else q->master_nack = sda_n;  /* 9th clock: the master's ACK */
++        }
++        return;
++    }
++    if (scl_b && !scl_n) {                /* SCL falling: we change SDA */
++        if (q->st == BB_ADDR || q->st == BB_WR) {
++            if (q->bitn == 8 && !q->acking) {
++                bool ack;
++                if (q->st == BB_ADDR) {
++                    q->rw = q->byte & 1;
++                    if (q->open) { i2c_end_transfer(s->bus); q->open = false; }
++                    ack = i2c_start_transfer(s->bus, q->byte >> 1, q->rw) == 0;
++                    q->open = ack;
++                } else {
++                    ack = i2c_send(s->bus, q->byte) == 0;
++                }
++                q->acking = true;
++                bb_sda(s, ack);
++                if (!ack) q->st = BB_NACKED;
++            } else if (q->acking) {        /* end of the ACK clock */
++                q->acking = false; q->bitn = 0; q->byte = 0;
++                bb_sda(s, false);
++                if (q->st == BB_ADDR) {
++                    q->st = q->rw ? BB_RD : BB_WR;
++                    if (q->st == BB_RD) { q->rbyte = i2c_recv(s->bus); q->master_nack = false; bb_sda(s, !(q->rbyte & 0x80)); }
++                }
++            }
++        } else if (q->st == BB_RD) {
++            if (q->bitn < 8) bb_sda(s, !((q->rbyte >> (7 - q->bitn)) & 1));
++            else if (q->bitn == 8 && !q->acking) { bb_sda(s, false); q->acking = true; }   /* let the master ACK */
++            else if (q->acking) {
++                q->acking = false;
++                if (q->master_nack) { q->st = BB_NACKED; bb_sda(s, false); }
++                else { q->bitn = 0; q->rbyte = i2c_recv(s->bus); bb_sda(s, !(q->rbyte & 0x80)); }
++            }
++        }
++    }
++}
++
++static void gpio_changed(CardputerState *s, uint64_t before)
++{
++    if (s->bus) {
++        uint64_t mid = gpio_all_levels_nosoft(s);
++        bitbang_i2c_edge(s, before, mid);
++    }
++    softspi_edge(s, before, gpio_all_levels_nosoft(s));
++    for (int i = 0; i < 49; i++) {
++        bool a = (before >> i) & 1, b = gpio_level(s, i);
++        int type = (s->pin[i] >> 7) & 7;
++        bool fire = false;
++        if (a != b) {
++            fire = (type == 1 && b) || (type == 2 && !b) || type == 3;
++        }
++        if ((type == 4 && !b) || (type == 5 && b)) {
++            fire = true;
++        }
++        if (fire) {
++            s->status |= 1ull << i;
++            if (i == PIN_KB_INT) CDBG("[gpio11] edge -> level %d (status set)\n", b);
++        }
++        if (i == PIN_SD_CS && a != b && s->sd_cs) {
++            qemu_set_irq(s->sd_cs, b);
++        }
++    }
++    gpio_irq_update(s);
++}
++
++static uint64_t gpio_all_levels(CardputerState *s)
++{
++    uint64_t v = 0;
++    for (int i = 0; i < 49; i++) {
++        if (gpio_level(s, i)) {
++            v |= 1ull << i;
++        }
++    }
++    return v;
++}
++
++static void set_ext(CardputerState *s, int pin, bool level)
++{
++    uint64_t before = gpio_all_levels(s);
++    if (level) {
++        s->ext |= 1ull << pin;
++    } else {
++        s->ext &= ~(1ull << pin);
++    }
++    gpio_changed(s, before);
++}
++
++static void cardputer_kb_int_update(CardputerState *s)
++{
++    bool asserted = s->tca && (s->tca->regs[0x02] & 0x1f) != 0;
++    set_ext(s, PIN_KB_INT, !asserted);  /* active low */
++}
++
++static uint64_t gpio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    CardputerState *s = opaque;
++    uint64_t lv = gpio_all_levels(s);
++    if (addr == 0x40 && s->soft.rbits) {
++        static int nl; if (nl++ < 12) CDBG("[in1] en35=%d drive=%d lvl=%d rpos=%d\n", (int)((s->enable >> 35) & 1), (int)((s->slave_drive >> 35) & 1), (int)((lv >> 35) & 1), s->soft.rpos);
++    }
++    switch (addr) {
++    case 0x04: return (uint32_t)s->out;
++    case 0x10: return (uint32_t)(s->out >> 32);
++    case 0x20: return (uint32_t)s->enable;
++    case 0x2C: return (uint32_t)(s->enable >> 32);
++    case 0x38: return s->strap;
++    case 0x3C: return (uint32_t)lv;
++    case 0x40: return (uint32_t)(lv >> 32);
++    case 0x44: return (uint32_t)s->status;
++    case 0x50: return (uint32_t)(s->status >> 32);
++    case 0x5C: case 0x64: {  /* PCPU / CPUSDIO int: status of pins enabled for that CPU */
++        uint32_t v = 0;
++        for (int i = 0; i < 32; i++) if (((s->status >> i) & 1) && (s->pin[i] & (0x1f << 13))) v |= 1u << i;
++        return v;
++    }
++    case 0x68: case 0x70: {
++        uint32_t v = 0;
++        for (int i = 32; i < 49; i++) if (((s->status >> i) & 1) && (s->pin[i] & (0x1f << 13))) v |= 1u << (i - 32);
++        return v;
++    }
++    case 0x14C: return (uint32_t)s->status;
++    case 0x150: return (uint32_t)(s->status >> 32);
++    }
++    if (addr >= 0x74 && addr < 0x74 + 49 * 4) {
++        return s->pin[(addr - 0x74) / 4];
++    }
++    if (addr < sizeof(s->gpio_regs)) {
++        return s->gpio_regs[addr / 4];
++    }
++    return 0;
++}
++
++static void gpio_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
++{
++    CardputerState *s = opaque;
++    static int nlog;
++    if (nlog++ < 30) CDBG("[gpio] w %03x = %08x\n", (unsigned)addr, (unsigned)v);
++    uint64_t before = gpio_all_levels(s);
++    uint64_t hi = (uint64_t)v << 32;
++    switch (addr) {
++    case 0x04: s->out = (s->out & ~0xffffffffull) | (uint32_t)v; break;
++    case 0x08: s->out |= (uint32_t)v; break;
++    case 0x0C: s->out &= ~(uint64_t)(uint32_t)v; break;
++    case 0x10: s->out = (s->out & 0xffffffffull) | hi; break;
++    case 0x14: s->out |= hi; break;
++    case 0x18: s->out &= ~hi; break;
++    case 0x20: s->enable = (s->enable & ~0xffffffffull) | (uint32_t)v; break;
++    case 0x24: s->enable |= (uint32_t)v; break;
++    case 0x28: s->enable &= ~(uint64_t)(uint32_t)v; break;
++    case 0x2C: s->enable = (s->enable & 0xffffffffull) | hi; break;
++    case 0x30: s->enable |= hi; break;
++    case 0x34: s->enable &= ~hi; break;
++    case 0x44: s->status = (s->status & ~0xffffffffull) | (uint32_t)v; break;
++    case 0x48: s->status |= (uint32_t)v; break;
++    case 0x4C: if (v & (1u << PIN_KB_INT)) CDBG("[gpio11] status cleared by firmware\n"); s->status &= ~(uint64_t)(uint32_t)v; break;
++    case 0x50: s->status = (s->status & 0xffffffffull) | hi; break;
++    case 0x54: s->status |= hi; break;
++    case 0x58: s->status &= ~hi; break;
++    default:
++        if (addr >= 0x74 && addr < 0x74 + 49 * 4) {
++            s->pin[(addr - 0x74) / 4] = v;
++        } else if (addr < sizeof(s->gpio_regs)) {
++            s->gpio_regs[addr / 4] = v;
++        }
++    }
++    /* level interrupts re-arm while the level holds */
++    gpio_changed(s, before);
++    /* the LCD reset line */
++    if (!((before >> PIN_LCD_RST) & 1) && gpio_level(s, PIN_LCD_RST)) {
++        s->lcd.madctl = 0;
++        s->lcd.on = false;
++    }
++}
++
++static const MemoryRegionOps gpio_ops = {
++    .read = gpio_read,
++    .write = gpio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* ------------------------------------------------------------------ ST7789 LCD */
++static void lcd_publish(CardputerState *s)
++{
++    if (!s->shm) {
++        return;
++    }
++    CardShm *m = s->shm;
++    /* the visible 135 x 240 window of the 240 x 320 controller RAM */
++    for (int y = 0; y < LCD_H; y++) {
++        const uint16_t *src = &s->lcd.gram[(y + 40) * 240 + 52];
++        uint16_t *dst = &m->fb[y * LCD_W];
++        for (int x = 0; x < LCD_W; x++) {
++            uint16_t c = src[x];
++            dst[x] = s->lcd.inv ? c : (uint16_t)~c;  /* this IPS panel needs INVON for true colours */
++        }
++    }
++    m->flags = (s->lcd.on ? 1 : 0) | (s->lcd.sleep ? 2 : 0);
++    m->frame++;
++    const char *dump = getenv("CARDPUTER_GRAMDUMP");
++    if (dump && m->frame % 100 == 0) {
++        FILE *f = fopen(dump, "wb");
++        if (f) { fwrite(s->lcd.gram, 2, 240 * 320, f); fwrite(&s->lcd.madctl, 1, 1, f); fclose(f); }
++    }
++}
++
++static void lcd_pixel(CardputerState *s, uint16_t c)
++{
++    Lcd *l = &s->lcd;
++    bool mv = l->madctl & 0x20, mx = l->madctl & 0x40, my = l->madctl & 0x80;
++    int x = l->cx, y = l->cy;
++    int maxx = mv ? 319 : 239, maxy = mv ? 239 : 319;
++    if (x <= maxx && y <= maxy) {
++        /* MV swaps the counters onto the panel; MX / MY then mirror the panel's own column / row */
++        int px = mv ? y : x, py = mv ? x : y;
++        if (mx) px = 239 - px;
++        if (my) py = 319 - py;
++        if (px >= 0 && px < 240 && py >= 0 && py < 320) {
++            l->gram[py * 240 + px] = c;
++        }
++    }
++    if (++l->cx > l->xe) {
++        l->cx = l->xs;
++        if (++l->cy > l->ye) {
++            l->cy = l->ys;
++        }
++    }
++    l->dirty = true;
++}
++
++static void lcd_byte(CardputerState *s, uint8_t b, bool data)
++{
++    Lcd *l = &s->lcd;
++    if (!data) {
++        if (l->dirty) {
++            lcd_publish(s);
++            l->dirty = false;
++        }
++        l->cmd = b;
++        l->argn = 0;
++        l->half = false;
++        switch (b) {
++        case 0x01: l->madctl = 0; l->on = false; l->inv = false; break;   /* SWRESET */
++        case 0x10: l->sleep = true; break;
++        case 0x11: l->sleep = false; break;
++        case 0x20: l->inv = false; break;
++        case 0x21: l->inv = true; break;
++        case 0x28: l->on = false; lcd_publish(s); break;
++        case 0x29: l->on = true; lcd_publish(s); break;
++        case 0x2C: l->cx = l->xs; l->cy = l->ys; break;                   /* RAMWR */
++        }
++        return;
++    }
++    if (l->argn < 8) {
++        l->args[l->argn] = b;
++    }
++    l->argn++;
++    switch (l->cmd) {
++    case 0x2A:
++        if (l->argn == 2) l->xs = (l->args[0] << 8) | l->args[1];
++        if (l->argn == 4) { l->xe = (l->args[2] << 8) | l->args[3]; l->cx = l->xs; }
++        break;
++    case 0x2B:
++        if (l->argn == 2) l->ys = (l->args[0] << 8) | l->args[1];
++        if (l->argn == 4) { l->ye = (l->args[2] << 8) | l->args[3]; l->cy = l->ys;
++            static int nw; if (s->shm && ((CardShm *)s->shm)->frame > 300 && nw++ < 60) CDBG("[lcd] win x %d-%d y %d-%d madctl %02x\n", l->xs, l->xe, l->ys, l->ye, l->madctl); }
++        break;
++    case 0x36: l->madctl = b; break;
++    case 0x2C: case 0x3C:
++        if (!l->half) {
++            l->hi = b;
++            l->half = true;
++        } else {
++            lcd_pixel(s, (l->hi << 8) | b);
++            l->half = false;
++        }
++        break;
++    }
++}
++
++static uint8_t lcd_read_byte(CardputerState *s)
++{
++    Lcd *l = &s->lcd;
++    static const uint8_t id[] = {0x85, 0x85, 0x52};
++    uint8_t v = 0;
++    switch (l->cmd) {
++    case 0x04: v = id[l->argn % 3]; break;
++    case 0xDA: v = 0x85; break;
++    case 0xDB: v = 0x85; break;
++    case 0xDC: v = 0x52; break;
++    case 0x0A: v = l->on ? 0x9c : 0x08; break;
++    }
++    l->argn++;
++    return v;
++}
++
++/* ------------------------------------------------------------------ GP-SPI (SPI2 = LCD, SPI3 = SD) */
++#define SPI_CMD      0x00
++#define SPI_ADDR     0x04
++#define SPI_USER     0x10
++#define SPI_USER1    0x14
++#define SPI_USER2    0x18
++#define SPI_MS_DLEN  0x1C
++#define SPI_DMA_CONF 0x30
++#define SPI_INT_ENA  0x34
++#define SPI_INT_CLR  0x38
++#define SPI_INT_RAW  0x3C
++#define SPI_INT_ST   0x40
++#define SPI_W0       0x98
++
++static uint8_t spi_xfer_byte(CardputerState *s, int idx, uint8_t out, bool rx)
++{
++    /* the LCD and the SD card share one SPI bus on the Cardputer: the chip select that is low decides */
++    if (!gpio_level(s, PIN_LCD_CS)) {
++        if (rx) {
++            return lcd_read_byte(s);
++        }
++        lcd_byte(s, out, gpio_level(s, PIN_LCD_DC));
++        return 0xff;
++    }
++    /* SD card on SPI3 */
++    if (!s->ssi) {
++        return 0xff;
++    }
++    return ssi_transfer(s->ssi, out);
++}
++
++
++static void spi_run(CardputerState *s, int idx)
++{
++    Spi *p = &s->spi[idx];
++    uint32_t user = p->regs[SPI_USER / 4];
++    static int nlog[2];
++    if (nlog[idx]++ < 40) CDBG("[spi%d] user=%08x dlen=%u dma=%08x dc=%d cs=%d w0=%08x\n", idx + 2, user, p->regs[SPI_MS_DLEN / 4] + 1,
++                          p->regs[SPI_DMA_CONF / 4], gpio_level(s, PIN_LCD_DC), gpio_level(s, idx ? PIN_SD_CS : PIN_LCD_CS), p->regs[SPI_W0 / 4]);
++    bool mosi = user & (1u << 27), miso = user & (1u << 28);
++    bool use_cmd = user & (1u << 31), use_addr = user & (1u << 30);
++    /* command and address phases (sent MSB first) */
++    if (use_cmd) {
++        int bits = ((p->regs[SPI_USER2 / 4] >> 28) & 0xf) + 1;
++        uint32_t v = p->regs[SPI_USER2 / 4] & 0xffff;
++        for (int b = bits - 8; b >= 0; b -= 8) spi_xfer_byte(s, idx, v >> b, false);
++    }
++    if (use_addr) {
++        int bits = ((p->regs[SPI_USER1 / 4] >> 27) & 0x1f) + 1;
++        uint32_t v = p->regs[SPI_ADDR / 4];
++        for (int b = bits - 8; b >= 0; b -= 8) spi_xfer_byte(s, idx, v >> b, false);
++    }
++    uint32_t bits = (p->regs[SPI_MS_DLEN / 4] & 0x3ffff) + 1;
++    uint32_t bytes = (bits + 7) / 8;
++    bool dma_tx = p->regs[SPI_DMA_CONF / 4] & (1u << 28);
++    if (mosi || miso) {
++        if (dma_tx && mosi && s->gdma) {
++            uint32_t chan;
++            if (esp_gdma_get_channel_periph(s->gdma, idx == 0 ? GDMA_SPI2 : GDMA_SPI3, ESP_GDMA_OUT_IDX, &chan)) {
++                /* one descriptor list can feed several SPI transfers: carry on where the last one stopped
++                 * unless the firmware started the list again (START bit set) */
++                bool fresh = FIELD_EX32(s->gdma->ch_conf[ESP_GDMA_OUT_IDX][chan].link, GDMA_OUT_LINK, START);
++                if (fresh) p->dma_off = 0;
++                uint8_t *buf = g_malloc(p->dma_off + bytes);
++                if (esp_gdma_read_channel(s->gdma, chan, buf, p->dma_off + bytes)) {
++                    for (uint32_t i = 0; i < bytes; i++) spi_xfer_byte(s, idx, buf[p->dma_off + i], false);
++                    p->dma_off += bytes;
++                } else {
++                    p->dma_off = 0;
++                }
++                g_free(buf);
++            }
++        } else {
++            uint8_t *w = (uint8_t *)&p->regs[SPI_W0 / 4];
++            for (uint32_t i = 0; i < bytes && i < 64; i++) {
++                uint8_t r = spi_xfer_byte(s, idx, mosi ? w[i] : 0xff, miso && !mosi);
++                if (miso) {
++                    w[i] = r;
++                }
++            }
++        }
++    }
++    if (s->lcd.dirty && gpio_level(s, PIN_LCD_CS)) {
++        lcd_publish(s);
++        s->lcd.dirty = false;
++    }
++    p->regs[SPI_INT_RAW / 4] |= 1u << 12;  /* trans_done */
++    qemu_set_irq(p->irq, (p->regs[SPI_INT_RAW / 4] & p->regs[SPI_INT_ENA / 4]) != 0);
++}
++
++static uint64_t spi_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Spi *p = opaque;
++    if (addr == SPI_INT_ST) {
++        return p->regs[SPI_INT_RAW / 4] & p->regs[SPI_INT_ENA / 4];
++    }
++    if (addr == 0xF0) {
++        return 0x2101190;  /* DATE */
++    }
++    return addr < sizeof(p->regs) ? p->regs[addr / 4] : 0;
++}
++
++static void spi_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
++{
++    Spi *p = opaque;
++    CardputerState *s = p->board;
++    static int nw[2];
++    if (nw[p->idx]++ < 40) CDBG("[spi%d w] %02x = %08x\n", p->idx + 2, (unsigned)addr, (unsigned)v);
++    if (addr >= sizeof(p->regs)) {
++        return;
++    }
++    if (addr == SPI_INT_CLR) {
++        p->regs[SPI_INT_RAW / 4] &= ~(uint32_t)v;
++        qemu_set_irq(p->irq, (p->regs[SPI_INT_RAW / 4] & p->regs[SPI_INT_ENA / 4]) != 0);
++        return;
++    }
++    if (addr == SPI_CMD) {
++        if (v & (1u << 24)) {
++            spi_run(s, p->idx);
++        }
++        p->regs[0] = v & ~((1u << 24) | (1u << 23));  /* USR and UPDATE clear when done */
++        return;
++    }
++    p->regs[addr / 4] = v;
++    if (addr == SPI_INT_ENA) {
++        qemu_set_irq(p->irq, (p->regs[SPI_INT_RAW / 4] & p->regs[SPI_INT_ENA / 4]) != 0);
++    }
++}
++
++static const MemoryRegionOps spi_ops = {
++    .read = spi_read,
++    .write = spi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* ------------------------------------------------------------------ I2C controllers */
++#define I2C_CTR      0x04
++#define I2C_SR       0x08
++#define I2C_FIFO_ST  0x14
++#define I2C_FIFO_CONF 0x18
++#define I2C_DATA     0x1C
++#define I2C_INT_RAW  0x20
++#define I2C_INT_CLR  0x24
++#define I2C_INT_ENA  0x28
++#define I2C_INT_ST   0x2C
++#define I2C_COMD0    0x58
++
++#define I2C_INT_END_DETECT   (1u << 3)
++#define I2C_INT_TRANS_COMPLETE (1u << 7)
++#define I2C_INT_NACK         (1u << 10)
++#define I2C_INT_TXFIFO_WM    (1u << 1)
++#define I2C_INT_RXFIFO_WM    (1u << 0)
++
++static void i2c_update_irq(I2c *c)
++{
++    qemu_set_irq(c->irq, (c->int_raw & c->int_ena) != 0);
++}
++
++static void i2c_run(CardputerState *s, I2c *c)
++{
++    /* the transfer state lives on between command batches: drivers send START + address, then the
++     * register, then a repeated START + read, each batch ending with END, and a STOP at the very end */
++    bool nack = false;
++    static int nlog;
++    if (nlog++ < 40) CDBG("[i2c] comd %08x %08x %08x %08x tx=%u\n", c->comd[0], c->comd[1], c->comd[2], c->comd[3], c->txn - c->txr);
++    for (int k = 0; k < 8; k++) {
++        uint32_t cmd = c->comd[k];
++        int op = (cmd >> 11) & 7, n = cmd & 0xff;
++        if (op == 6) {                  /* (repeated) START: the next written byte is an address */
++            c->need_addr = true;
++        } else if (op == 1) {           /* WRITE */
++            for (int i = 0; i < n; i++) {
++                uint8_t b = c->txn > c->txr ? c->tx[c->txr++ % 32] : 0xff;
++                if (c->need_addr) {
++                    c->need_addr = false;
++                    c->recv = b & 1;
++                    if (i2c_start_transfer(s->bus, b >> 1, c->recv)) {   /* also a repeated start */
++                        nack = true;
++                        if (c->busy_open) { i2c_end_transfer(s->bus); }
++                        c->busy_open = false;
++                    } else {
++                        c->busy_open = true;
++                    }
++                } else if (c->busy_open && !c->recv) {
++                    if (i2c_send(s->bus, b)) nack = true;
++                }
++            }
++        } else if (op == 3) {           /* READ */
++            for (int i = 0; i < n; i++) {
++                uint8_t b = c->busy_open && c->recv ? i2c_recv(s->bus) : 0xff;
++                if (c->rxn - c->rxr < 32) c->rx[c->rxn++ % 32] = b;
++            }
++        } else if (op == 2) {           /* STOP */
++            if (c->busy_open) i2c_end_transfer(s->bus);
++            c->busy_open = false;
++            c->comd[k] |= 1u << 31;
++            c->int_raw |= I2C_INT_TRANS_COMPLETE;
++            break;
++        } else if (op == 4) {           /* END: the driver loads the next batch */
++            c->comd[k] |= 1u << 31;
++            c->int_raw |= I2C_INT_END_DETECT;
++            break;
++        }
++        c->comd[k] |= 1u << 31;
++        if (nack) break;
++    }
++    if (nack) c->int_raw |= I2C_INT_NACK | I2C_INT_TRANS_COMPLETE;
++    c->int_raw |= I2C_INT_TXFIFO_WM;
++    if (c->rxn > c->rxr) c->int_raw |= I2C_INT_RXFIFO_WM;
++    i2c_update_irq(c);
++}
++
++static uint64_t i2c_read(void *opaque, hwaddr addr, unsigned size)
++{
++    I2c *c = opaque;
++    switch (addr) {
++    case I2C_SR: {
++        uint32_t rxc = c->rxn - c->rxr, txc = c->txn - c->txr;
++        return (rxc << 8) | (txc << 18);
++    }
++    case I2C_FIFO_ST:
++        return (c->rxr % 32) | ((c->rxn % 32) << 5) | ((c->txr % 32) << 10) | ((c->txn % 32) << 15);
++    case I2C_DATA:
++        if (c->rxn > c->rxr) return c->rx[c->rxr++ % 32];
++        return 0;
++    case I2C_INT_RAW: return c->int_raw;
++    case I2C_INT_ENA: return c->int_ena;
++    case I2C_INT_ST: return c->int_raw & c->int_ena;
++    case 0xF8: return 0x20070201;  /* DATE */
++    }
++    if (addr >= I2C_COMD0 && addr < I2C_COMD0 + 32) {
++        return c->comd[(addr - I2C_COMD0) / 4];
++    }
++    if (addr >= 0x180 && addr < 0x200) {  /* RX FIFO by address */
++        return c->rx[((addr - 0x180) / 4) % 32];
++    }
++    return addr < sizeof(c->regs) ? c->regs[addr / 4] : 0;
++}
++
++static void i2c_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
++{
++    I2c *c = opaque;
++    switch (addr) {
++    case I2C_CTR:
++        c->regs[addr / 4] = v & ~(1u << 5);
++        if (v & (1u << 5)) {
++            i2c_run(c->board, c);
++        }
++        return;
++    case I2C_FIFO_CONF:
++        c->regs[addr / 4] = v;
++        if (v & (1u << 12)) { c->rxn = c->rxr = 0; }
++        if (v & (1u << 13)) { c->txn = c->txr = 0; }
++        return;
++    case I2C_DATA:
++        if (c->txn - c->txr < 32) c->tx[c->txn++ % 32] = v;
++        return;
++    case I2C_INT_CLR:
++        c->int_raw &= ~(uint32_t)v;
++        i2c_update_irq(c);
++        return;
++    case I2C_INT_ENA:
++        c->int_ena = v;
++        i2c_update_irq(c);
++        return;
++    }
++    if (addr >= I2C_COMD0 && addr < I2C_COMD0 + 32) {
++        c->comd[(addr - I2C_COMD0) / 4] = v;
++        return;
++    }
++    if (addr >= 0x100 && addr < 0x180) {  /* TX FIFO by address */
++        int i = (addr - 0x100) / 4;
++        c->tx[i % 32] = v;
++        if (i + 1 > c->txn) c->txn = i + 1;
++        return;
++    }
++    if (addr < sizeof(c->regs)) {
++        c->regs[addr / 4] = v;
++    }
++}
++
++static const MemoryRegionOps i2c_ops = {
++    .read = i2c_read,
++    .write = i2c_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* ------------------------------------------------------------------ SENS (ADC): conversions finish at once */
++static uint64_t sens_read(void *opaque, hwaddr addr, unsigned size)
++{
++    CardputerState *s = opaque;
++    uint32_t v = addr < sizeof(s->sens) ? s->sens[addr / 4] : 0;
++    if (addr == 0x0C || addr == 0x30) {      /* SAR_MEAS1/2_CTRL2: done + mid-scale data */
++        v = (v & ~0xffffu) | (1u << 16) | 2048;
++    }
++    if (addr == 0x40) {                       /* SAR_SLAVE_ADDR1: meas_status = idle */
++        v &= ~(0xffu << 22);
++    }
++    return v;
++}
++static void sens_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
++{
++    CardputerState *s = opaque;
++    if (addr < sizeof(s->sens)) s->sens[addr / 4] = v;
++}
++static const MemoryRegionOps sens_ops = {
++    .read = sens_read,
++    .write = sens_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* ------------------------------------------------------------------ IO_MUX and RTC IO (pin pulls) */
++static uint64_t iomux_read(void *opaque, hwaddr addr, unsigned size)
++{
++    CardputerState *s = opaque;
++    return addr < sizeof(s->iomux) ? s->iomux[addr / 4] : 0;
++}
++static void iomux_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
++{
++    CardputerState *s = opaque;
++    uint64_t before = gpio_all_levels(s);
++    if (addr < sizeof(s->iomux)) s->iomux[addr / 4] = v;
++    gpio_changed(s, before);
++}
++static const MemoryRegionOps iomux_ops = {
++    .read = iomux_read, .write = iomux_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++static uint64_t rtcio_read(void *opaque, hwaddr addr, unsigned size)
++{
++    CardputerState *s = opaque;
++    if (addr == 0x24) {  /* RTC_GPIO_IN: levels of GPIO0-21 in bits 10.. */
++        uint32_t v = 0;
++        for (int i = 0; i <= 21; i++) if (gpio_level(s, i)) v |= 1u << (10 + i);
++        return v;
++    }
++    return addr < sizeof(s->rtcio) ? s->rtcio[addr / 4] : 0;
++}
++static void rtcio_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
++{
++    CardputerState *s = opaque;
++    uint64_t before = gpio_all_levels(s);
++    if (addr < sizeof(s->rtcio)) s->rtcio[addr / 4] = v;
++    gpio_changed(s, before);
++}
++static const MemoryRegionOps rtcio_ops = {
++    .read = rtcio_read, .write = rtcio_write, .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 1, .max_access_size = 4 },
++};
++
++/* ------------------------------------------------------------------ the window link */
++static void cardputer_poll(void *opaque)
++{
++    CardputerState *s = opaque;
++    CardShm *m = s->shm;
++    if (m) {
++        while (m->kr != m->kw) {
++            uint8_t k = m->keys[m->kr % 256];
++            m->kr++;
++            int x = k & 15, y = (k >> 4) & 7;
++            bool down = k & 0x80;
++            int row = x / 2, col = y + ((x & 1) ? 4 : 0);   /* inverse of the M5Cardputer remap */
++            if (s->tca) tca_push(s->tca, (row * 10 + col + 1) | (down ? 0x80 : 0));
++            CDBG("[kb] key x%d y%d %s -> event %02x, cfg=%02x int_stat=%02x gpio11 type=%u ena=%x\n", x, y, down ? "down" : "up",
++                 (row * 10 + col + 1) | (down ? 0x80 : 0), s->tca ? s->tca->regs[0x01] : 0, s->tca ? s->tca->regs[0x02] : 0,
++                 (s->pin[PIN_KB_INT] >> 7) & 7, (s->pin[PIN_KB_INT] >> 13) & 0x1f);
++        }
++        bool g0 = m->g0;
++        if (g0 != s->g0_down) {
++            s->g0_down = g0;
++            set_ext(s, PIN_G0, !g0);
++        }
++        m->backlight = gpio_level(s, PIN_LCD_BL) ? 255 : 255;  /* LEDC PWM is not emulated: always on */
++    }
++    timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 5);
++}
++
++static void cardputer_realize(DeviceState *dev, Error **errp)
++{
++    CardputerState *s = CARDPUTER(dev);
++    const char *path = getenv("CARDPUTER_SHM");
++    if (path) {
++        int fd = open(path, O_RDWR);
++        if (fd >= 0) {
++            void *p = mmap(NULL, sizeof(CardShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++            close(fd);
++            if (p != MAP_FAILED) {
++                s->shm = p;
++                ((CardShm *)p)->magic = CARD_SHM_MAGIC;
++            }
++        }
++        if (!s->shm) {
++            error_report("cardputer: can't map %s", path);
++        }
++    }
++    s->timer = timer_new_ms(QEMU_CLOCK_REALTIME, cardputer_poll, s);
++    timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 10);
++}
++
++static void cardputer_init(Object *obj)
++{
++    CardputerState *s = CARDPUTER(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++    s->ext = ~0ull;           /* undriven inputs read high (pull-ups) */
++    s->strap = 0x08;          /* SPI flash boot */
++    memory_region_init_io(&s->gpio_mr, obj, &gpio_ops, s, "cardputer.gpio", 0x700);
++    sysbus_init_mmio(sbd, &s->gpio_mr);
++    for (int i = 0; i < 2; i++) {
++        s->spi[i].board = s;
++        s->spi[i].idx = i;
++        memory_region_init_io(&s->spi[i].mr, obj, &spi_ops, &s->spi[i], i ? "cardputer.spi3" : "cardputer.spi2", 0x1000);
++        sysbus_init_mmio(sbd, &s->spi[i].mr);
++        s->i2c[i].board = s;
++        memory_region_init_io(&s->i2c[i].mr, obj, &i2c_ops, &s->i2c[i], i ? "cardputer.i2c1" : "cardputer.i2c0", 0x1000);
++        sysbus_init_mmio(sbd, &s->i2c[i].mr);
++    }
++    memory_region_init_io(&s->sens_mr, obj, &sens_ops, s, "cardputer.sens", 0x400);
++    sysbus_init_mmio(sbd, &s->sens_mr);
++    memory_region_init_io(&s->iomux_mr, obj, &iomux_ops, s, "cardputer.iomux", 0x1000);
++    sysbus_init_mmio(sbd, &s->iomux_mr);
++    memory_region_init_io(&s->rtcio_mr, obj, &rtcio_ops, s, "cardputer.rtcio", 0x400);
++    sysbus_init_mmio(sbd, &s->rtcio_mr);
++    sysbus_init_irq(sbd, &s->gpio_irq);
++    sysbus_init_irq(sbd, &s->spi[0].irq);
++    sysbus_init_irq(sbd, &s->spi[1].irq);
++    sysbus_init_irq(sbd, &s->i2c[0].irq);
++    sysbus_init_irq(sbd, &s->i2c[1].irq);
++}
++
++static void cardputer_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->realize = cardputer_realize;
++}
++
++static const TypeInfo cardputer_info = {
++    .name = TYPE_CARDPUTER,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(CardputerState),
++    .instance_init = cardputer_init,
++    .class_init = cardputer_class_init,
++};
++
++static void cardputer_register_types(void)
++{
++    type_register_static(&cardputer_info);
++    type_register_static(&tca_info);
++    type_register_static(&regchip_info);
++}
++type_init(cardputer_register_types)
++
++/* ------------------------------------------------------------------ board assembly (called by the esp32s3 machine) */
++void cardputer_board_init(MemoryRegion *sys_mem, DeviceState *intmatrix, ESPGdmaState *gdma,
++                          int irq_gpio, int irq_spi2, int irq_spi3, int irq_i2c0, int irq_i2c1)
++{
++    DeviceState *dev = qdev_new(TYPE_CARDPUTER);
++    CardputerState *s = CARDPUTER(dev);
++    s->gdma = gdma;
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    /* over the stock (empty) models, so higher priority */
++    memory_region_add_subregion_overlap(sys_mem, 0x60004000, sysbus_mmio_get_region(sbd, 0), 2);
++    memory_region_add_subregion_overlap(sys_mem, 0x60024000, sysbus_mmio_get_region(sbd, 1), 2);
++    memory_region_add_subregion_overlap(sys_mem, 0x60013000, sysbus_mmio_get_region(sbd, 2), 2);
++    memory_region_add_subregion_overlap(sys_mem, 0x60025000, sysbus_mmio_get_region(sbd, 3), 2);
++    memory_region_add_subregion_overlap(sys_mem, 0x60027000, sysbus_mmio_get_region(sbd, 4), 2);
++    memory_region_add_subregion_overlap(sys_mem, 0x60008800, sysbus_mmio_get_region(sbd, 5), 2);
++    memory_region_add_subregion_overlap(sys_mem, 0x60009000, sysbus_mmio_get_region(sbd, 6), 2);
++    memory_region_add_subregion_overlap(sys_mem, 0x60008400, sysbus_mmio_get_region(sbd, 7), 2);
++    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(intmatrix, irq_gpio));
++    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(intmatrix, irq_spi2));
++    sysbus_connect_irq(sbd, 2, qdev_get_gpio_in(intmatrix, irq_spi3));
++    sysbus_connect_irq(sbd, 3, qdev_get_gpio_in(intmatrix, irq_i2c0));
++    sysbus_connect_irq(sbd, 4, qdev_get_gpio_in(intmatrix, irq_i2c1));
++
++    /* one I2C bus behind both controllers (same pins on the Cardputer) */
++    s->bus = i2c_init_bus(dev, "i2c");
++    I2CSlave *kb = i2c_slave_create_simple(s->bus, TYPE_CARD_TCA8418, 0x34);
++    s->tca = CARD_TCA8418(kb);
++    s->tca->board = s;
++    i2c_slave_create_simple(s->bus, TYPE_CARD_REGCHIP, 0x18);   /* ES8311 codec */
++
++    /* SD card in SPI mode on SPI3 */
++    s->ssi = ssi_create_bus(dev, "ssi");
++    DeviceState *sddev = ssi_create_peripheral(s->ssi, "ssi-sd");
++    DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
++    DeviceState *card = qdev_new(TYPE_SD_CARD_SPI);
++    if (dinfo) {
++        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo), &error_fatal);
++    }
++    qdev_realize_and_unref(card, qdev_get_child_bus(sddev, "sd-bus"), &error_fatal);
++    s->sd_cs = qdev_get_gpio_in_named(sddev, SSI_GPIO_CS, 0);
++    qemu_set_irq(s->sd_cs, 1);
++}
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index dc9ff35..a84af0a 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -264,6 +264,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+   'esp32c3_jtag.c',
+   'esp32s3_rtc_cntl.c',
+   'esp32s3_rng.c',
++  'cardputer.c',
+   'esp32s3_pms.c',
+   'esp_hmac.c',
+   'esp32s3_hmac.c'
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index f9bd03f..d60071f 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -1402,6 +1402,7 @@ static sd_rsp_type_t sd_cmd_GO_IDLE_STATE(SDState *sd, SDRequest req)
+ static sd_rsp_type_t spi_cmd_SEND_OP_COND(SDState *sd, SDRequest req)
+ {
+     sd->state = sd_transfer_state;
++    sd->mode = sd_data_transfer_mode;   /* SPI: ready for data right after initialisation */
+ 
+     return sd_r1;
+ }
+@@ -1577,7 +1578,8 @@ static sd_rsp_type_t emmc_cmd_SEND_EXT_CSD(SDState *sd, SDRequest req)
+ /* CMD9 */
+ static sd_rsp_type_t spi_cmd_SEND_CSD(SDState *sd, SDRequest req)
+ {
+-    if (sd->state != sd_standby_state) {
++    /* SPI-mode cards answer CSD reads after initialisation too (transfer state) */
++    if (sd->state != sd_standby_state && sd->state != sd_transfer_state) {
+         return sd_invalid_state_for_cmd(sd, req);
+     }
+     return sd_cmd_to_sendingdata(sd, req, sd_req_get_address(sd, req),
+@@ -1596,7 +1598,7 @@ static sd_rsp_type_t sd_cmd_SEND_CSD(SDState *sd, SDRequest req)
+ /* CMD10 */
+ static sd_rsp_type_t spi_cmd_SEND_CID(SDState *sd, SDRequest req)
+ {
+-    if (sd->state != sd_standby_state) {
++    if (sd->state != sd_standby_state && sd->state != sd_transfer_state) {
+         return sd_invalid_state_for_cmd(sd, req);
+     }
+     return sd_cmd_to_sendingdata(sd, req, sd_req_get_address(sd, req),
+diff --git a/hw/sd/ssi-sd.c b/hw/sd/ssi-sd.c
+index 1594051..7661681 100644
+--- a/hw/sd/ssi-sd.c
++++ b/hw/sd/ssi-sd.c
+@@ -65,6 +65,7 @@ struct ssi_sd_state {
+     int32_t response_pos;
+     int32_t stopping;
+     SDBus sdbus;
++    bool ready;      /* initialised (ACMD41 answered without IDLE): CMD58 no longer reports idle */
+ };
+ 
+ #define TYPE_SSI_SD "ssi-sd"
+@@ -180,8 +181,13 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+                 /* CMD8/CMD58 returns R3/R7 response */
+                 DPRINTF("Returned R3/R7\n");
+                 s->arglen = 5;
+-                s->response[0] = 1;
++                s->response[0] = (s->cmd == 58 && s->ready) ? 0 : 1;
+                 memcpy(&s->response[1], longresp, 4);
++            } else if (s->cmd == 13 && s->arglen == 16) {
++                /* SPI SEND_STATUS: a 2-byte R2 (card OK) */
++                s->arglen = 2;
++                s->response[0] = 0;
++                s->response[1] = 0;
+             } else if (s->arglen != 4) {
+                 BADF("Unexpected response to cmd %d\n", s->cmd);
+                 /* Illegal command is about as near as we can get.  */
+@@ -204,6 +210,11 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+                 status = 0;
+                 if (((cardstatus >> 9) & 0xf) < 4)
+                     status |= SSI_SDR_IDLE;
++                if (s->cmd == 0) {
++                    s->ready = false;
++                } else if (s->cmd == 41 && !(status & SSI_SDR_IDLE)) {
++                    s->ready = true;
++                }
+                 if (cardstatus & ERASE_RESET)
+                     status |= SSI_SDR_ERASE_RESET;
+                 if (cardstatus & ILLEGAL_COMMAND)
+diff --git a/hw/xtensa/Kconfig b/hw/xtensa/Kconfig
+index 5866207..1f30eda 100644
+--- a/hw/xtensa/Kconfig
++++ b/hw/xtensa/Kconfig
+@@ -44,5 +44,7 @@ config XTENSA_ESP32S3
+     select DWC_SDMMC
+     select TMP105
+     select ESP_RGB
++    select SSI_SD
++    select I2C
+ 
+ 
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index 5a60acf..7ea48ae 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -61,6 +61,7 @@
+ #include "hw/timer/esp32s3_timg.h"
+ #include "hw/timer/esp32s3_systimer.h"
+ #include "hw/gpio/esp32s3_gpio.h"
++#include "hw/misc/cardputer.h"
+ #include "hw/misc/esp32s3_xts_aes.h"
+ #include "hw/misc/esp32s3_pms.h"
+ #include "hw/net/can/esp32s3_twai.h"
+@@ -1003,7 +1004,14 @@ static void esp32s3_machine_init(MachineState *machine)
+     esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
+ 
+     
+-    esp32s3_machine_init_sd(ss);
++    if (getenv("CARDPUTER")) {
++        /* M5Stack Cardputer ADV: GPIO, SPI LCD, SPI SD card (-drive if=sd), I2C keyboard */
++        cardputer_board_init(sys_mem, intmatrix_dev, ESP_GDMA(&ss->gdma), ETS_GPIO_INTR_SOURCE,
++                             ETS_SPI2_INTR_SOURCE, ETS_SPI3_INTR_SOURCE,
++                             ETS_I2C_EXT0_INTR_SOURCE, ETS_I2C_EXT1_INTR_SOURCE);
++    } else {
++        esp32s3_machine_init_sd(ss);
++    }
+ 
+     /* Need MMU initialized prior to ELF loading,
+      * so that ELF gets loaded into virtual addresses
+diff --git a/include/hw/misc/cardputer.h b/include/hw/misc/cardputer.h
+new file mode 100644
+index 0000000..04bb8db
+--- /dev/null
++++ b/include/hw/misc/cardputer.h
+@@ -0,0 +1,87 @@
++/*
++ * M5Stack Cardputer ADV board peripherals (see hw/misc/cardputer.c)
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "hw/i2c/i2c.h"
++#include "hw/ssi/ssi.h"
++#include "hw/dma/esp_gdma.h"
++
++#define TYPE_CARDPUTER "cardputer.board"
++OBJECT_DECLARE_SIMPLE_TYPE(CardputerState, CARDPUTER)
++
++typedef struct CardTca8418 CardTca8418;
++
++typedef struct Spi {
++    MemoryRegion mr;
++    uint32_t regs[64];
++    uint32_t dma_off;
++    int idx;
++    qemu_irq irq;
++    CardputerState *board;
++} Spi;
++
++typedef struct I2c {
++    MemoryRegion mr;
++    uint32_t regs[64];
++    uint32_t comd[8];
++    uint8_t tx[32], rx[32];
++    uint32_t txn, txr, rxn, rxr;
++    uint32_t int_raw, int_ena;
++    bool busy_open, need_addr, recv;
++    qemu_irq irq;
++    CardputerState *board;
++} I2c;
++
++typedef struct Lcd {
++    uint16_t gram[240 * 320];
++    uint8_t cmd, args[8], madctl, hi;
++    int argn;
++    int xs, xe, ys, ye, cx, cy;
++    bool inv, on, sleep, half, dirty;
++} Lcd;
++
++typedef struct SoftSpi {
++    int nbits, rbits, rpos;
++    uint8_t byte;
++    uint64_t rdata;
++} SoftSpi;
++
++typedef struct BbI2c {
++    int st, bitn;
++    uint8_t byte, rbyte;
++    bool rw, acking, open, master_nack;
++} BbI2c;
++
++struct CardputerState {
++    SysBusDevice parent_obj;
++    MemoryRegion gpio_mr, sens_mr, iomux_mr, rtcio_mr;
++    uint32_t iomux[0x1000 / 4];
++    uint32_t rtcio[0x400 / 4];
++    qemu_irq gpio_irq;
++    uint64_t out, enable, status, ext;
++    uint64_t slave_drive, slave_level;
++    SoftSpi soft;
++    BbI2c bb;
++    uint32_t pin[49];
++    uint32_t gpio_regs[0x700 / 4];
++    uint32_t strap;
++    uint32_t sens[0x400 / 4];
++    Spi spi[2];
++    I2c i2c[2];
++    I2CBus *bus;
++    CardTca8418 *tca;
++    SSIBus *ssi;
++    qemu_irq sd_cs;
++    Lcd lcd;
++    ESPGdmaState *gdma;
++    void *shm;
++    QEMUTimer *timer;
++    bool g0_down;
++};
++
++void cardputer_board_init(MemoryRegion *sys_mem, DeviceState *intmatrix, ESPGdmaState *gdma,
++                          int irq_gpio, int irq_spi2, int irq_spi3, int irq_i2c0, int irq_i2c1);

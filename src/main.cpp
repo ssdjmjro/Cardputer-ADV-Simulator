@@ -5,6 +5,7 @@
 // pressed" picture of the body.
 #include <M5Cardputer.h>
 #include "sim.h"
+#include "emu.h"
 #include "common.h"   // from the firmware folder (FW in the Makefile)
 #include <SDL2/SDL.h>
 #include <sys/stat.h>
@@ -511,8 +512,10 @@ void drawPanel() {
   Painter p{*s};
   for (int j = 0; j < H * K; j++) s->drawFastHLine(0, j, W * K, mix(C_BG0, C_BG1, (float)j / (H * K)));
   auto T = [&](const char* t, int x, int y, const lgfx::IFont* f, uint32_t c, float sz = 1, int d = top_left) { p.text(t, x - O, y, f, c, d, sz); };
-  T("WAVE OS", PX, PY + 2, &fonts::FreeSansBold24pt7b, 0xffffff, 0.95f);
-  char v[64]; snprintf(v, sizeof v, "firmware %s  -  Cardputer ADV simulator", FW_VER);
+  T(emu::active ? "EMULATOR" : "WAVE OS", PX, PY + 2, &fonts::FreeSansBold24pt7b, 0xffffff, 0.95f);
+  char v[96];
+  if (emu::active) snprintf(v, sizeof v, "%s  -  Cardputer ADV (ESP32-S3)", emu::name().c_str());
+  else snprintf(v, sizeof v, "firmware %s  -  Cardputer ADV simulator", FW_VER);
   T(v, PX, PY + 52, &fonts::FreeSans12pt7b, 0x8a93a0, 0.6f);
   // status pill
   uint32_t sc = sim::power == sim::RUNNING ? 0x3ddc84 : sim::power == sim::LIGHT_SLEEP ? 0xffc14a : 0x7d8590;
@@ -540,7 +543,8 @@ void drawPanel() {
     T(rows[i].b, x + 102, y, &fonts::FreeSans12pt7b, 0x9aa3ae, 0.52f);
   }
   char info[160];
-  snprintf(info, sizeof info, "sound %s   backlight %d%%   cpu %u MHz", cfg.mute ? "muted (Fn+M)" : "on",
+  if (emu::active) snprintf(info, sizeof info, "emulated ESP32-S3  -  no sound / Wi-Fi in this mode");
+  else snprintf(info, sizeof info, "sound %s   backlight %d%%   cpu %u MHz", cfg.mute ? "muted (Fn+M)" : "on",
            M5Cardputer.Display.getBrightness() * 100 / 255, (unsigned)sim::cpuMHz());
   T(info, PX, PY + 654, &fonts::FreeSans12pt7b, 0x7d8794, 0.5f);
   for (auto& b : buttons) {
@@ -549,7 +553,7 @@ void drawPanel() {
     p.s.drawRoundRect((b.x - O) * K, b.y * K, b.w * K, b.h * K, 12 * K, fl ? C_ACC : 0x343b48);
     T(b.label, b.x + b.w / 2, b.y + b.h / 2 + 1, &fonts::FreeSansBold12pt7b, fl ? 0xffffff : 0xcfd6df, 0.6f, middle_center);
   }
-  std::string sd = "SD card: " + sim::sdRoot();
+  std::string sd = "SD card: " + (emu::active ? emu::sdImage() : sim::sdRoot());
   if (sd.size() > 60) sd = "SD card: ..." + sd.substr(sd.size() - 48);
   T(sd.c_str(), PX, PY + 738, &fonts::FreeSans12pt7b, 0x6f7986, 0.48f);
   if (texPanel) SDL_DestroyTexture(texPanel);
@@ -557,6 +561,12 @@ void drawPanel() {
 }
 
 std::string statusText() {
+  if (emu::active) {
+    bool on; uint32_t frames;
+    emu::frame(on, frames);
+    if (!emu::running()) return "EMULATOR STOPPED - press RESET";
+    return frames ? (on ? "RUNNING " + emu::name() : "SCREEN OFF - running") : "BOOTING " + emu::name() + "...";
+  }
   switch ((int)sim::power) {
     case sim::LIGHT_SLEEP: return "SLEEPING - press any key";
     case sim::DEEP_SLEEP: return "POWERED DOWN - press G0 (F1)";
@@ -571,6 +581,26 @@ std::string statusText() {
 uint32_t lcdPx[240 * 135];
 
 void renderLcd() {
+  if (emu::active) {  // the emulated panel: 135 x 240 portrait, shown turned to landscape
+    bool on; uint32_t frames;
+    const uint16_t* fb = emu::frame(on, frames);
+    for (int i = 0; i < 240 * 135; i++) {
+      uint32_t c = 0x050607;
+      if (fb && on && frames) {
+        int X = i % 240, Y = i / 240;
+        uint16_t v = fb[X * 135 + (134 - Y)];
+        int r = ((v >> 11) & 31) * 255 / 31, g = ((v >> 5) & 63) * 255 / 63, bl = (v & 31) * 255 / 31;
+        c = (r << 16) | (g << 8) | bl;
+        if (c < 0x050607) c = 0x050607;
+      }
+      lcdPx[i] = c;
+    }
+    SDL_UpdateTexture(texLcd, nullptr, lcdPx, 240 * 4);
+    SDL_SetRenderTarget(ren, texLcdBig);
+    SDL_RenderCopy(ren, texLcd, nullptr, nullptr);
+    SDL_SetRenderTarget(ren, nullptr);
+    return;
+  }
   auto* buf = (const uint16_t*)M5Cardputer.Display.getBuffer();
   bool on = buf && sim::power == sim::RUNNING && !M5Cardputer.Display.asleep();
   int b = M5Cardputer.Display.getBrightness();
@@ -721,7 +751,7 @@ void onButton(int id) {
   if (id == 1) { sim::setG0(true); SDL_Delay(60); sim::setG0(false); }
   if (id == 2) sim::shake();
   if (id == 3) screenshot();
-  if (id == 4) sim::reboot("poweron", nullptr);
+  if (id == 4) { if (emu::active) emu::restart(); else sim::reboot("poweron", nullptr); }
 }
 
 void updateTilt() {
@@ -803,6 +833,25 @@ int main(int argc, char** argv) {
   SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
   setenv("SDL_VIDEO_X11_WMCLASS", "waveos-sim", 0);      // so the desktop matches the window to its icon
   setenv("SDL_VIDEO_WAYLAND_WMCLASS", "waveos-sim", 0);
+  // any-firmware mode: waveos-sim firmware.bin [--sd card.img]
+  {
+    const char* bin = nullptr; const char* sd = nullptr;
+    for (int i = 1; i < argc; i++) {
+      std::string a = argv[i];
+      if ((a == "--bin" || a == "-b") && i + 1 < argc) bin = argv[++i];
+      else if ((a == "--sd" || a == "-s") && i + 1 < argc) sd = argv[++i];
+      else if (a.size() > 4 && a.substr(a.size() - 4) == ".bin") bin = argv[i];
+      else if (a == "--help" || a == "-h") {
+        printf("usage: waveos-sim                      run WAVE OS (built from source)\n"
+               "       waveos-sim firmware.bin [--sd card.img]   run any Cardputer ADV firmware in the emulator\n");
+        return 0;
+      }
+    }
+    if (bin) {
+      std::string err;
+      if (!emu::start(bin, sd, err)) { fprintf(stderr, "[emu] %s\n", err.c_str()); return 1; }
+    }
+  }
   if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
     fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
     return 1;
@@ -813,7 +862,8 @@ int main(int argc, char** argv) {
   float s0 = std::min(usable.w * 0.92f / LW, usable.h * 0.90f / LH);
   if (getenv("WAVEOS_SIM_SCALE")) s0 = atof(getenv("WAVEOS_SIM_SCALE"));
   s0 = std::max(0.4f, std::min(s0, 1.6f));
-  win = SDL_CreateWindow("WAVE OS - Cardputer ADV simulator", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, (int)(LW * s0),
+  std::string title = emu::active ? "Cardputer ADV - " + emu::name() : std::string("WAVE OS - Cardputer ADV simulator");
+  win = SDL_CreateWindow(title.c_str(), SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, (int)(LW * s0),
                          (int)(LH * s0), SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
   if (!win) { fprintf(stderr, "window: %s\n", SDL_GetError()); return 1; }
   ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_TARGETTEXTURE);
@@ -852,13 +902,17 @@ int main(int argc, char** argv) {
   drawPanel();
   frame();
 
-  printf("[sim] WAVE OS simulator - SD card folder: %s\n", sim::sdRoot().c_str());
-  sim::startFirmware();
+  if (emu::active) sim::startIO();  // the emulator runs the firmware; keep the stdin test commands
+  else {
+    printf("[sim] WAVE OS simulator - SD card folder: %s\n", sim::sdRoot().c_str());
+    sim::startFirmware();
+  }
 
   uint32_t lastFrame = 0;
   for (;;) {
     SDL_Event e;
     while (SDL_PollEvent(&e)) handle(e);
+    if (emu::active) emu::pumpInput();
     std::string shot;
     while (sim::takeScreenshotRequest(shot)) {
       if (shot.rfind("key ", 0) == 0) {  // "!key Up 120": press a PC key (for scripted tests)
@@ -870,6 +924,7 @@ int main(int argc, char** argv) {
         handle(ev);
         uint32_t t = SDL_GetTicks();
         while (SDL_GetTicks() - t < (uint32_t)ms) {
+          if (emu::active) emu::pumpInput();
           frame();
           SDL_Delay(5);
           std::string sub;  // screenshots asked for while the key is down
