@@ -1,6 +1,7 @@
 // WAVE OS simulator - the Cardputer ADV hardware, implemented on the PC.
 // Graphics are the real M5GFX library drawing into memory; the simulator window shows that memory.
 #pragma once
+#include "driver/i2c.h"
 #include "Arduino.h"
 #include <M5GFX.h>
 #include <vector>
@@ -117,8 +118,21 @@ struct Power_Class {
 };
 
 struct I2C_Class {
+  bool ext = false;  // the Grove port: a simulated PN532 NFC module can sit there (src/nfc_sim.cpp)
   uint8_t readRegister8(uint8_t, uint8_t, uint32_t) { return 0; }
   bool writeRegister8(uint8_t, uint8_t, uint8_t, uint32_t) { return true; }
+  int sda = -1, scl = -1;
+  bool begin();
+  bool begin(int port, int sda_, int scl_) { sda = sda_; scl = scl_; return begin(); }
+  int getPort() const { return ext ? 0 : 1; }
+  bool scanID(uint8_t addr, uint32_t freq = 100000) const { bool ok = start(addr, false, freq); stop(); return ok; }
+  bool release() const { return true; }
+  bool start(uint8_t addr, bool read, uint32_t freq) const;
+  bool restart(uint8_t addr, bool read, uint32_t freq) const { return start(addr, read, freq); }
+  bool stop() const;
+  bool write(uint8_t d) const { return write(&d, 1); }
+  bool write(const uint8_t* d, size_t n) const;
+  bool read(uint8_t* d, size_t n, bool last_nack = false) const;
 };
 
 struct M5Unified {
@@ -129,6 +143,7 @@ struct M5Unified {
   Mic_Class Mic;
   Power_Class Power;
   I2C_Class In_I2C;
+  I2C_Class Ex_I2C{true};
   SimDisplay& Display;
   M5Unified(SimDisplay& d) : Display(d) {}
 };

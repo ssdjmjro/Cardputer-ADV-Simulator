@@ -105,6 +105,7 @@ static void stdinThread() {
     if (getenv("WAVEOS_SIM_DEBUGIO")) fprintf(stderr, "[io] line %s", line.c_str());
     std::lock_guard<std::mutex> l(inMx);
     if (line.rfind("!shot ", 0) == 0 || line.rfind("!key ", 0) == 0 || line.rfind("!btn ", 0) == 0) { std::string p = line.substr(line[1] == 's' ? 6 : 1); while (!p.empty() && isspace((uint8_t)p.back())) p.pop_back(); shotReq.push_back(p); }
+    else if (line.rfind("!nfc ", 0) == 0) { std::string v = line.substr(5); while (!v.empty() && isspace((uint8_t)v.back())) v.pop_back(); sim::nfcTag(v.c_str()); }
     else for (char ch : line) inBuf.push_back((uint8_t)ch);
     line.clear();
   }

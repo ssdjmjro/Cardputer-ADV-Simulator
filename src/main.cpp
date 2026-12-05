@@ -590,8 +590,7 @@ void renderLcd() {
         int X = i % 240, Y = i / 240;
         uint16_t v = fb[X * 135 + (134 - Y)];
         int r = ((v >> 11) & 31) * 255 / 31, g = ((v >> 5) & 63) * 255 / 63, bl = (v & 31) * 255 / 31;
-        c = (r << 16) | (g << 8) | bl;
-        if (c < 0x050607) c = 0x050607;
+        c = (std::max(r, 5) << 16) | (std::max(g, 6) << 8) | std::max(bl, 7);
       }
       lcdPx[i] = c;
     }
@@ -613,8 +612,8 @@ void renderLcd() {
       v = (uint16_t)((v >> 8) | (v << 8));
       int r = ((v >> 11) & 31) * 255 / 31, g = ((v >> 5) & 63) * 255 / 63, bl = (v & 31) * 255 / 31;
       r = r * L >> 8; g = g * L >> 8; bl = bl * L >> 8;
-      c = (r << 16) | (g << 8) | bl;
-      if (c < 0x050607) c = 0x050607;  // an LCD's black is never fully black
+      // an LCD's black is never fully black (per channel: pure blues have no red at all)
+      c = (std::max(r, 5) << 16) | (std::max(g, 6) << 8) | std::max(bl, 7);
     }
     lcdPx[i] = c;
   }

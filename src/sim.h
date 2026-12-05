@@ -43,4 +43,5 @@ void audioInit();
 void audioClose();
 extern std::atomic<int> audioLevel;              // last output peak 0..32767 (for the speaker glow)
 bool takeScreenshotRequest(std::string& path);   // stdin "!shot <file>" (testing)
+void nfcTag(const char* kind);                   // simulated PN532: "ntag", "classic", "none" (no tag) or "off" (no module)
 }  // namespace sim
